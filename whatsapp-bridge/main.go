@@ -793,6 +793,11 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	// Read-only media streaming endpoint (streams bytes in memory without writing to /data/store)
+	http.HandleFunc("/api/media", mediaHandler(func(ctx context.Context, messageID, chatJID string) (*mediaBlob, error) {
+		return downloadMediaBytes(ctx, client, messageStore, messageID, chatJID)
+	}))
+
 	// Read-only endpoints use their own read-only connection to messages.db only
 	if readDB, err := openReadOnlyDB("store/messages.db"); err != nil {
 		fmt.Printf("Read API disabled: %v\n", err)

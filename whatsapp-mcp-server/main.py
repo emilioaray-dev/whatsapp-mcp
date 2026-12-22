@@ -20,6 +20,8 @@ from service_client import (
     ServiceError,
     get_service_client,
 )
+from surreal_cache import get_transcript_cache
+from transcribe import transcribe_audio_bytes
 
 # Initialize FastMCP server
 mcp = FastMCP("whatsapp")
@@ -49,7 +51,7 @@ def list_messages(
     include_context: bool = True,
     context_before: int = 1,
     context_after: int = 1
-) -> List[Dict[str, Any]]:
+) -> Any:
     """Get WhatsApp messages matching specified criteria with optional context.
     
     Args:
@@ -91,7 +93,7 @@ def list_chats(
     page: int = 0,
     include_last_message: bool = True,
     sort_by: str = "last_active"
-) -> List[Dict[str, Any]]:
+) -> Any:
     """Get WhatsApp chats matching specified criteria.
     
     Args:
@@ -116,7 +118,7 @@ def list_chats(
     return chats
 
 @mcp.tool()
-def search_messages(query: str, limit: int = 20) -> List[Dict[str, Any]]:
+def search_messages(query: str, limit: int = 20) -> Any:
     """Search message text across all WhatsApp chats (newest first).
 
     Args:
@@ -301,6 +303,78 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
             "message": "Failed to download media"
         }
 
+@mcp.tool()
+def transcribe_audio(
+    message_id: str,
+    chat_jid: str,
+    language: str = "auto",
+) -> Dict[str, Any]:
+    """Transcribe a WhatsApp voice note / audio message on demand using whisper-cli.
+
+    Checks SurrealDB transcript cache first (when configured). On miss, fetches audio bytes
+    from the bridge (without persisting audio on disk), runs whisper-cli, caches the text,
+    and returns the transcript.
+
+    Args:
+        message_id: The ID of the audio message to transcribe
+        chat_jid: The JID of the chat containing the message
+        language: Language code (e.g. "es", "en") or "auto" (default)
+    """
+    cache = get_transcript_cache()
+    if cache:
+        cached = cache.get(chat_jid, message_id)
+        if cached:
+            return {
+                "success": True,
+                "text": cached.get("text", ""),
+                "cached": True,
+                "sha256": cached.get("sha256", ""),
+                "language": cached.get("language", language),
+            }
+
+    svc = get_service_client()
+    sha256_hex = ""
+    if svc:
+        try:
+            audio_bytes, _content_type, sha256_hex = svc.get_media_bytes(message_id, chat_jid)
+        except ServiceError as e:
+            return {"success": False, "message": str(e)}
+    else:
+        file_path = whatsapp_download_media(message_id, chat_jid)
+        if not file_path:
+            return {"success": False, "message": "Failed to download audio media"}
+        with open(file_path, "rb") as f:
+            audio_bytes = f.read()
+
+    try:
+        text, duration_ms = transcribe_audio_bytes(audio_bytes, language=language)
+    except Exception as e:
+        return {"success": False, "message": f"Transcription failed: {e}"}
+
+    if cache and text:
+        cache.put(
+            chat_jid=chat_jid,
+            message_id=message_id,
+            sha256=sha256_hex,
+            text=text,
+            language=language,
+            duration_ms=duration_ms,
+        )
+
+    return {
+        "success": True,
+        "text": text,
+        "cached": False,
+        "sha256": sha256_hex,
+        "language": language,
+        "duration_ms": duration_ms,
+    }
+
+
 if __name__ == "__main__":
-    # Initialize and run the server
-    mcp.run(transport='stdio')
+    import os
+    transport = os.environ.get("MCP_TRANSPORT", "stdio")
+    if transport in ("sse", "streamable-http"):
+        mcp.settings.host = os.environ.get("MCP_HOST", "127.0.0.1")
+        mcp.settings.port = int(os.environ.get("MCP_PORT", "8765"))
+    mcp.run(transport=transport)

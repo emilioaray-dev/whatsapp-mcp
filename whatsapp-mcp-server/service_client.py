@@ -26,7 +26,8 @@ NOT_AVAILABLE_FILES = (
 )
 DENIED = "service denied this operation (check profile credentials)"
 
-_REQUIRED_ENV = ("WA_SERVICE_TOKEN", "CF_ACCESS_CLIENT_ID", "CF_ACCESS_CLIENT_SECRET")
+_REQUIRED_ENV = ("WA_SERVICE_TOKEN",)
+_CF_ENV = ("CF_ACCESS_CLIENT_ID", "CF_ACCESS_CLIENT_SECRET")
 _LOCAL_HOSTS = {"localhost", "127.0.0.1"}
 
 
@@ -42,24 +43,32 @@ def validate_base_url(url: str) -> str:
         raise ServiceError("WA_SERVICE_URL must be a plain base URL")
     if parts.scheme == "https" and parts.hostname:
         return url
-    if parts.scheme == "http" and parts.hostname in _LOCAL_HOSTS:
+    if parts.scheme == "http" and parts.hostname and (
+        parts.hostname in _LOCAL_HOSTS
+        or parts.hostname.endswith(".svc")
+        or parts.hostname.endswith(".svc.cluster.local")
+    ):
         return url
-    raise ServiceError("WA_SERVICE_URL must use https:// (http:// only for localhost)")
+    raise ServiceError("WA_SERVICE_URL must use https:// (http:// only for localhost or cluster .svc)")
 
 
 class ServiceClient:
     def __init__(self, base_url: str):
         self.base_url = validate_base_url(base_url)
+        self._is_https = urlsplit(self.base_url).scheme == "https"
 
     def _headers(self) -> Dict[str, str]:
-        missing = [name for name in _REQUIRED_ENV if not os.environ.get(name)]
+        required = _REQUIRED_ENV + (_CF_ENV if self._is_https else ())
+        missing = [name for name in required if not os.environ.get(name)]
         if missing:
             raise ServiceError("service mode requires these environment variables: " + ", ".join(missing))
-        return {
+        headers = {
             "Authorization": f"Bearer {os.environ['WA_SERVICE_TOKEN']}",
-            "CF-Access-Client-Id": os.environ["CF_ACCESS_CLIENT_ID"],
-            "CF-Access-Client-Secret": os.environ["CF_ACCESS_CLIENT_SECRET"],
         }
+        if os.environ.get("CF_ACCESS_CLIENT_ID") and os.environ.get("CF_ACCESS_CLIENT_SECRET"):
+            headers["CF-Access-Client-Id"] = os.environ["CF_ACCESS_CLIENT_ID"]
+            headers["CF-Access-Client-Secret"] = os.environ["CF_ACCESS_CLIENT_SECRET"]
+        return headers
 
     def _request(self, method: str, path: str, params: Optional[Dict[str, Any]] = None,
                  payload: Optional[Dict[str, Any]] = None) -> Any:
@@ -121,6 +130,33 @@ class ServiceClient:
         except ServiceError as e:
             return False, str(e)
         return bool(result.get("success", False)), str(result.get("message", "Unknown response"))
+
+    def get_media_bytes(self, message_id: str, chat_jid: str) -> Tuple[bytes, str, str]:
+        """Stream raw media bytes from GET /api/media without persisting on the bridge host."""
+        headers = self._headers()
+        try:
+            resp = requests.get(
+                self.base_url + "/api/media",
+                params={"chat_jid": chat_jid, "message_id": message_id},
+                headers=headers,
+                timeout=(5, 30),
+                allow_redirects=False,
+            )
+        except requests.Timeout:
+            raise ServiceError("media request timed out") from None
+        except requests.RequestException:
+            raise ServiceError("service unreachable") from None
+        if resp.status_code in (401, 403):
+            raise ServiceError(DENIED)
+        if resp.status_code == 404:
+            raise ServiceError("media message not found")
+        if resp.status_code == 413:
+            raise ServiceError("media exceeds size limit")
+        if resp.status_code != 200:
+            raise ServiceError(f"service error: HTTP {resp.status_code}")
+        content_type = resp.headers.get("Content-Type", "application/octet-stream")
+        sha256_hex = resp.headers.get("X-Media-SHA256", "")
+        return resp.content, content_type, sha256_hex
 
     def download_media(self, message_id: str, chat_jid: str) -> Dict[str, Any]:
         try:
