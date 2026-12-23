@@ -24,6 +24,11 @@ from service_client import (
 )
 from surreal_cache import get_transcript_cache
 from transcribe import transcribe_audio_bytes
+from scheduled_messages import (
+    ScheduledMessageDispatcher,
+    get_schedule_store,
+    is_scheduler_enabled,
+)
 
 # Initialize FastMCP server (allow LAN/NetBird/cluster Host headers when bound to 0.0.0.0)
 _transport_security = (
@@ -378,8 +383,117 @@ def transcribe_audio(
     }
 
 
+@mcp.tool()
+def schedule_message(
+    recipient: str,
+    message: str,
+    send_at: str,
+    timezone: str,
+    not_after: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Schedule a WhatsApp text message for future delivery via SurrealDB.
+
+    The message is persisted in SurrealDB (`personal/whatsapp`) and dispatched by the
+    always-on cluster worker during the allowed window (`send_at` .. `not_after`).
+    If the worker is unavailable past `not_after`, the message expires fail-closed and
+    is never sent outside the window.
+
+    Args:
+        recipient: Phone number with country code (no +) or WhatsApp JID
+        message: Exact text message to send
+        send_at: ISO-8601 date/time (e.g. "2026-12-23T09:15:00" or with offset)
+        timezone: IANA timezone name (e.g. "America/New_York", "America/Caracas", "Europe/Madrid")
+        not_after: Optional ISO-8601 expiry cutoff (defaults to send_at + 1 hour)
+        idempotency_key: Optional caller key to prevent duplicate scheduling on retry
+    """
+    store = get_schedule_store()
+    if not store:
+        return {
+            "success": False,
+            "message": "SurrealDB scheduler store is not configured (SURREAL_URL/USER/PASS required)",
+        }
+    try:
+        return store.schedule(
+            recipient=recipient,
+            message=message,
+            send_at=send_at,
+            tz_name=timezone,
+            not_after=not_after,
+            idempotency_key=idempotency_key,
+        )
+    except (ValueError, RuntimeError) as exc:
+        return {"success": False, "message": str(exc)}
+
+
+@mcp.tool()
+def list_scheduled_messages(
+    status: Optional[str] = None,
+    recipient: Optional[str] = None,
+    limit: int = 20,
+) -> Dict[str, Any]:
+    """List scheduled WhatsApp messages stored in SurrealDB.
+
+    Args:
+        status: Optional filter: pending, sending, sent, cancelled, expired, or failed
+        recipient: Optional substring filter on recipient phone/JID
+        limit: Maximum number of records to return (default 20, max 100)
+    """
+    store = get_schedule_store()
+    if not store:
+        return {
+            "success": False,
+            "message": "SurrealDB scheduler store is not configured (SURREAL_URL/USER/PASS required)",
+            "messages": [],
+        }
+    try:
+        items = store.list_messages(status=status, recipient=recipient, limit=limit)
+        return {"success": True, "count": len(items), "messages": items}
+    except (ValueError, RuntimeError) as exc:
+        return {"success": False, "message": str(exc), "messages": []}
+
+
+@mcp.tool()
+def cancel_scheduled_message(schedule_id: str) -> Dict[str, Any]:
+    """Cancel a pending scheduled WhatsApp message before it is dispatched.
+
+    Args:
+        schedule_id: The schedule_id returned by schedule_message (e.g. "sm_...")
+    """
+    store = get_schedule_store()
+    if not store:
+        return {
+            "success": False,
+            "message": "SurrealDB scheduler store is not configured (SURREAL_URL/USER/PASS required)",
+        }
+    try:
+        return store.cancel(schedule_id)
+    except (ValueError, RuntimeError) as exc:
+        return {"success": False, "message": str(exc)}
+
+
+def _dispatch_send(recipient: str, message: str) -> tuple[bool, str]:
+    svc = get_service_client()
+    if svc:
+        return svc.send_message(recipient, message)
+    return whatsapp_send_message(recipient, message)
+
+
 if __name__ == "__main__":
-    import os
+    import logging
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if is_scheduler_enabled():
+        _store = get_schedule_store()
+        if _store:
+            _dispatcher = ScheduledMessageDispatcher(
+                store=_store,
+                send_fn=_dispatch_send,
+                poll_seconds=float(os.environ.get("WA_SCHEDULER_POLL_SECONDS", "10")),
+                jitter_min_seconds=float(os.environ.get("WA_SCHEDULER_JITTER_MIN_SECONDS", "5")),
+                jitter_max_seconds=float(os.environ.get("WA_SCHEDULER_JITTER_MAX_SECONDS", "25")),
+                min_gap_seconds=float(os.environ.get("WA_SCHEDULER_MIN_GAP_SECONDS", "60")),
+            )
+            _dispatcher.start()
     transport = os.environ.get("MCP_TRANSPORT", "stdio")
     if transport in ("sse", "streamable-http"):
         mcp.settings.host = os.environ.get("MCP_HOST", "127.0.0.1")

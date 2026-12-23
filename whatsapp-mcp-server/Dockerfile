@@ -13,7 +13,7 @@ RUN git clone --depth 1 --branch v1.7.4 https://github.com/ggml-org/whisper.cpp.
 
 FROM python:3.12-slim-bookworm
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg libgomp1 ca-certificates \
+ && apt-get install -y --no-install-recommends ffmpeg libgomp1 ca-certificates tzdata \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd -g 10001 wa && useradd -u 10001 -g 10001 -d /app -s /usr/sbin/nologin wa
 WORKDIR /app
@@ -21,7 +21,7 @@ COPY --from=whisper-build /build/build/bin/whisper-cli /usr/local/bin/whisper-cl
 COPY --from=whisper-build /models/ggml-small-q5_1.bin /models/ggml-small-q5_1.bin
 COPY pyproject.toml ./
 RUN pip install --no-cache-dir "httpx>=0.28.1" "mcp[cli]>=1.8.0,<2" "requests>=2.32.3"
-COPY main.py whatsapp.py audio.py service_client.py surreal_cache.py transcribe.py ./
+COPY main.py whatsapp.py audio.py service_client.py surreal_cache.py transcribe.py scheduled_messages.py ./
 USER 10001:10001
 ENV MCP_TRANSPORT=streamable-http \
     MCP_HOST=0.0.0.0 \
