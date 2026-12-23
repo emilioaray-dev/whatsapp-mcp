@@ -30,10 +30,15 @@ class TestServiceClientAndCache(unittest.TestCase):
 
     @patch("surreal_cache.requests.post")
     def test_surreal_cache_get_and_put(self, mock_post):
-        resp = MagicMock()
-        resp.status_code = 200
-        resp.json.return_value = [{"status": "OK", "result": [{"text": "hola mundo", "sha256": "abc"}]}]
-        mock_post.return_value = resp
+        signin_resp = MagicMock()
+        signin_resp.status_code = 200
+        signin_resp.json.return_value = {"token": "jwt-test-token"}
+
+        sql_resp = MagicMock()
+        sql_resp.status_code = 200
+        sql_resp.json.return_value = [{"status": "OK", "result": [{"text": "hola mundo", "sha256": "abc"}]}]
+
+        mock_post.side_effect = [signin_resp, sql_resp, sql_resp]
 
         cache = SurrealTranscriptCache("http://surrealdb.surrealdb.svc:8000", "whatsapp", "secret")
         hit = cache.get("123@lid", "MSG1")

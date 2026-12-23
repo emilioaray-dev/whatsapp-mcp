@@ -1,5 +1,8 @@
 """SurrealDB 4.x HTTP cache for WhatsApp audio transcripts (fail-open).
 
+Authenticates as a database-level EDITOR user via POST /signin (NS/DB/user/pass) and uses
+the returned Bearer JWT on POST /sql. Automatically refreshes the JWT on HTTP 401.
+
 Configured via environment variables:
   SURREAL_URL  (e.g. http://surrealdb.surrealdb.svc:8000)
   SURREAL_USER (database-level EDITOR user for personal/whatsapp)
@@ -27,34 +30,65 @@ def _record_key(chat_jid: str, message_id: str) -> str:
 class SurrealTranscriptCache:
     def __init__(self, url: str, user: str, password: str, ns: str = "personal", db: str = "whatsapp"):
         self.url = url.rstrip("/")
-        self.auth = (user, password)
-        self.headers = {
-            "Accept": "application/json",
-            "Content-Type": "text/plain",
-            "surreal-ns": ns,
-            "surreal-db": db,
-        }
+        self.user = user
+        self.password = password
+        self.ns = ns
+        self.db = db
+        self._token: Optional[str] = None
 
-    def _sql(self, query: str) -> Optional[Any]:
+    def _signin(self) -> Optional[str]:
         try:
             resp = requests.post(
-                f"{self.url}/sql",
-                data=query.encode("utf-8"),
-                headers=self.headers,
-                auth=self.auth,
+                f"{self.url}/signin",
+                json={"NS": self.ns, "DB": self.db, "user": self.user, "pass": self.password},
+                headers={"Accept": "application/json", "Content-Type": "application/json"},
                 timeout=TIMEOUT,
             )
             if resp.status_code != 200:
                 return None
-            payload = resp.json()
-            if not isinstance(payload, list) or not payload:
-                return None
-            first = payload[-1]
-            if first.get("status") != "OK":
-                return None
-            return first.get("result")
+            tok = resp.json().get("token")
+            if isinstance(tok, str) and tok:
+                self._token = tok
+                return tok
+            return None
         except Exception:
             return None
+
+    def _sql(self, query: str) -> Optional[Any]:
+        token = self._token or self._signin()
+        if not token:
+            return None
+        for attempt in range(2):
+            try:
+                resp = requests.post(
+                    f"{self.url}/sql",
+                    data=query.encode("utf-8"),
+                    headers={
+                        "Accept": "application/json",
+                        "Content-Type": "text/plain",
+                        "Authorization": f"Bearer {token}",
+                        "surreal-ns": self.ns,
+                        "surreal-db": self.db,
+                    },
+                    timeout=TIMEOUT,
+                )
+                if resp.status_code == 401 and attempt == 0:
+                    token = self._signin()
+                    if not token:
+                        return None
+                    continue
+                if resp.status_code != 200:
+                    return None
+                payload = resp.json()
+                if not isinstance(payload, list) or not payload:
+                    return None
+                first = payload[-1]
+                if first.get("status") != "OK":
+                    return None
+                return first.get("result")
+            except Exception:
+                return None
+        return None
 
     def get(self, chat_jid: str, message_id: str) -> Optional[Dict[str, Any]]:
         rec_id = _record_key(chat_jid, message_id)
