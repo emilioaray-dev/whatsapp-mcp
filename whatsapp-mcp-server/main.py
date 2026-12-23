@@ -1,5 +1,7 @@
+import os
 from typing import List, Dict, Any, Optional
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from whatsapp import (
     search_contacts as whatsapp_search_contacts,
     list_messages as whatsapp_list_messages,
@@ -23,8 +25,13 @@ from service_client import (
 from surreal_cache import get_transcript_cache
 from transcribe import transcribe_audio_bytes
 
-# Initialize FastMCP server
-mcp = FastMCP("whatsapp")
+# Initialize FastMCP server (allow LAN/NetBird/cluster Host headers when bound to 0.0.0.0)
+_transport_security = (
+    TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    if os.environ.get("MCP_HOST", "127.0.0.1") == "0.0.0.0"
+    else None
+)
+mcp = FastMCP("whatsapp", transport_security=_transport_security)
 
 @mcp.tool()
 def search_contacts(query: str) -> List[Dict[str, Any]]:
