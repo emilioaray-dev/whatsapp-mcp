@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestMediaHandler(t *testing.T) {
@@ -74,5 +76,53 @@ func TestExtractDirectPathFromURL(t *testing.T) {
 	alreadyPath := "/v/t62.7118-24/123_n.enc?ccb=11-4&oh=01_xyz"
 	if got := extractDirectPathFromURL(alreadyPath); got != alreadyPath {
 		t.Fatalf("extractDirectPathFromURL(alreadyPath) = %q, want %q", got, alreadyPath)
+	}
+}
+
+func TestTouchChatPreservesNameAndStoresOutgoing(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`
+		CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TIMESTAMP);
+		CREATE TABLE messages (
+			id TEXT, chat_jid TEXT, sender TEXT, content TEXT, timestamp TIMESTAMP,
+			is_from_me BOOLEAN, media_type TEXT, filename TEXT, url TEXT,
+			media_key BLOB, file_sha256 BLOB, file_enc_sha256 BLOB, file_length INTEGER,
+			PRIMARY KEY (id, chat_jid)
+		);
+	`)
+	if err != nil {
+		t.Fatalf("create tables: %v", err)
+	}
+	store := &MessageStore{db: db}
+
+	t1 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 24, 16, 0, 0, 0, time.UTC)
+	if err := store.StoreChat("115157300695075@lid", "Jonathan Barajas", t1); err != nil {
+		t.Fatalf("StoreChat: %v", err)
+	}
+	if err := store.TouchChat("115157300695075@lid", t2); err != nil {
+		t.Fatalf("TouchChat: %v", err)
+	}
+	var gotName string
+	if err := db.QueryRow("SELECT name FROM chats WHERE jid = ?", "115157300695075@lid").Scan(&gotName); err != nil {
+		t.Fatalf("scan chat: %v", err)
+	}
+	if gotName != "Jonathan Barajas" {
+		t.Fatalf("TouchChat overwrote name: got %q, want %q", gotName, "Jonathan Barajas")
+	}
+	if err := store.StoreMessage("MSG1", "115157300695075@lid", "584144871209", "hola", t2, true, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("StoreMessage: %v", err)
+	}
+	var gotContent string
+	var gotFromMe bool
+	if err := db.QueryRow("SELECT content, is_from_me FROM messages WHERE id = 'MSG1'").Scan(&gotContent, &gotFromMe); err != nil {
+		t.Fatalf("scan message: %v", err)
+	}
+	if gotContent != "hola" || !gotFromMe {
+		t.Fatalf("got (%q, %v), want (hola, true)", gotContent, gotFromMe)
 	}
 }

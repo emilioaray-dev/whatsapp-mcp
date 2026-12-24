@@ -109,6 +109,17 @@ func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time
 	return err
 }
 
+// TouchChat updates last_message_time without overwriting an existing chat name.
+func (store *MessageStore) TouchChat(jid string, lastMessageTime time.Time) error {
+	fallbackName := strings.SplitN(jid, "@", 2)[0]
+	_, err := store.db.Exec(
+		`INSERT INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)
+		 ON CONFLICT(jid) DO UPDATE SET last_message_time = excluded.last_message_time`,
+		jid, fallbackName, lastMessageTime,
+	)
+	return err
+}
+
 // Store a message in the database
 func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
 	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
@@ -206,7 +217,7 @@ type SendMessageRequest struct {
 
 // Function to send a WhatsApp message
 // mediaData must already have been read through readMediaFile; mediaPath only names it.
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, mediaData []byte) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, mediaData []byte) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -359,10 +370,44 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
+	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
 
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err)
+	}
+
+	// Persist outgoing API-sent message so list_messages/search_messages see it immediately.
+	if messageStore != nil {
+		ts := resp.Timestamp
+		if ts.IsZero() {
+			ts = time.Now()
+		}
+		chatJID := recipientJID.String()
+		sender := ""
+		if client.Store != nil && client.Store.ID != nil {
+			sender = client.Store.ID.User
+		}
+		mediaType, filename, mediaURL, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg)
+		if err := messageStore.TouchChat(chatJID, ts); err != nil {
+			fmt.Printf("Warning: failed to update chat timestamp for outgoing message: %v\n", err)
+		}
+		if err := messageStore.StoreMessage(
+			resp.ID,
+			chatJID,
+			sender,
+			message,
+			ts,
+			true,
+			mediaType,
+			filename,
+			mediaURL,
+			mediaKey,
+			fileSHA256,
+			fileEncSHA256,
+			fileLength,
+		); err != nil {
+			fmt.Printf("Warning: failed to store outgoing message %s: %v\n", resp.ID, err)
+		}
 	}
 
 	return true, fmt.Sprintf("Message sent to %s", recipient)
@@ -725,7 +770,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			lastChars(req.Recipient, 4), len(req.Message), req.MediaPath != "")
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, mediaPath, mediaData)
+		success, message := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, mediaPath, mediaData)
 		fmt.Printf("Message sent to ...%s: %t\n", lastChars(req.Recipient, 4), success)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
