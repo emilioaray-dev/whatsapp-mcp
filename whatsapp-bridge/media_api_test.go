@@ -63,3 +63,16 @@ func TestMediaHandler(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractDirectPathFromURL(t *testing.T) {
+	full := "https://mmg.whatsapp.net/v/t62.7117-24/850159795_n.enc?ccb=11-4&oh=01_abc&oe=6AF9E78E&_nc_sid=5e03e0&mms3=true"
+	want := "/v/t62.7117-24/850159795_n.enc?ccb=11-4&oh=01_abc&oe=6AF9E78E&_nc_sid=5e03e0&mms3=true"
+	if got := extractDirectPathFromURL(full); got != want {
+		t.Fatalf("extractDirectPathFromURL(full) = %q, want %q", got, want)
+	}
+
+	alreadyPath := "/v/t62.7118-24/123_n.enc?ccb=11-4&oh=01_xyz"
+	if got := extractDirectPathFromURL(alreadyPath); got != alreadyPath {
+		t.Fatalf("extractDirectPathFromURL(alreadyPath) = %q, want %q", got, alreadyPath)
+	}
+}
