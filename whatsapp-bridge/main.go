@@ -285,6 +285,9 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 			mimeType = "video/quicktime"
 
 		// Document types (for any other file type)
+		case "pdf":
+			mediaType = whatsmeow.MediaDocument
+			mimeType = "application/pdf"
 		default:
 			mediaType = whatsmeow.MediaDocument
 			mimeType = "application/octet-stream"
@@ -353,8 +356,10 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 				FileLength:    &resp.FileLength,
 			}
 		case whatsmeow.MediaDocument:
+			docName := filepath.Base(mediaPath)
 			msg.DocumentMessage = &waProto.DocumentMessage{
-				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
+				Title:         proto.String(docName),
+				FileName:      proto.String(docName),
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -842,6 +847,15 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	// Read-only media streaming endpoint (streams bytes in memory without writing to /data/store)
 	http.HandleFunc("/api/media", mediaHandler(func(ctx context.Context, messageID, chatJID string) (*mediaBlob, error) {
 		return downloadMediaBytes(ctx, client, messageStore, messageID, chatJID)
+	}))
+
+	// Multipart media upload endpoint (streams bytes in memory, zero disk writes; gated by WA_SEND_TOKEN in gateway)
+	http.HandleFunc("/api/send-media", sendMediaHandler(func(recipient, caption, filename string, data []byte) (bool, string) {
+		fmt.Printf("Received request to send media to ...%s (%s, %d bytes)\n",
+			lastChars(recipient, 4), filename, len(data))
+		ok, msg := sendWhatsAppMessage(client, messageStore, recipient, caption, filename, data)
+		fmt.Printf("Media sent to ...%s: %t\n", lastChars(recipient, 4), ok)
+		return ok, msg
 	}))
 
 	// Read-only endpoints use their own read-only connection to messages.db only

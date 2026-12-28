@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -124,5 +126,44 @@ func TestTouchChatPreservesNameAndStoresOutgoing(t *testing.T) {
 	}
 	if gotContent != "hola" || !gotFromMe {
 		t.Fatalf("got (%q, %v), want (hola, true)", gotContent, gotFromMe)
+	}
+}
+
+func TestSendMediaHandler(t *testing.T) {
+	var gotRecipient, gotCaption, gotFilename string
+	var gotData []byte
+	h := sendMediaHandler(func(recipient, caption, filename string, data []byte) (bool, string) {
+		gotRecipient = recipient
+		gotCaption = caption
+		gotFilename = filename
+		gotData = append([]byte(nil), data...)
+		return true, "Message sent"
+	})
+
+	// 1. Reject GET
+	rec := httptest.NewRecorder()
+	h(rec, httptest.NewRequest(http.MethodGet, "/api/send-media", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET got %d, want 405", rec.Code)
+	}
+
+	// 2. Valid PDF multipart upload
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("recipient", "584144871209@s.whatsapp.net")
+	_ = mw.WriteField("caption", "Factura dic")
+	fw, _ := mw.CreateFormFile("file", "../../evil/factura-2026-12.pdf")
+	_, _ = fw.Write([]byte("%PDF-1.4 test"))
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/send-media", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec = httptest.NewRecorder()
+	h(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST valid got %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	if gotRecipient != "584144871209@s.whatsapp.net" || gotCaption != "Factura dic" || gotFilename != "factura-2026-12.pdf" || string(gotData) != "%PDF-1.4 test" {
+		t.Fatalf("unexpected capture: recipient=%q caption=%q filename=%q data=%q", gotRecipient, gotCaption, gotFilename, string(gotData))
 	}
 }

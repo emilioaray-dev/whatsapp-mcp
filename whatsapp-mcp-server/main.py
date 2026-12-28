@@ -246,19 +246,22 @@ def send_message(
     }
 
 @mcp.tool()
-def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
+def send_file(recipient: str, media_path: str, caption: str = "") -> Dict[str, Any]:
     """Send a file such as a picture, raw audio, video or document via WhatsApp to the specified recipient. For group messages use the JID.
     
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
         media_path: The absolute path to the media file to send (image, video, document)
+        caption: Optional caption text to accompany the file
     
     Returns:
         A dictionary containing success status and a status message
     """
-    if get_service_client():
-        return {"success": False, "message": NOT_AVAILABLE_FILES}
+    svc = get_service_client()
+    if svc:
+        success, status_message = svc.send_media(recipient, media_path, caption=caption)
+        return {"success": success, "message": status_message}
 
     # Call the whatsapp_send_file function
     success, status_message = whatsapp_send_file(recipient, media_path)
@@ -279,8 +282,28 @@ def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
     Returns:
         A dictionary containing success status and a status message
     """
-    if get_service_client():
-        return {"success": False, "message": NOT_AVAILABLE_FILES}
+    svc = get_service_client()
+    if svc:
+        if not os.path.isfile(media_path):
+            return {"success": False, "message": f"Audio file not found: {media_path}"}
+        temp_ogg = None
+        upload_path = media_path
+        try:
+            if not media_path.lower().endswith(".ogg"):
+                import audio as wa_audio
+                temp_ogg = wa_audio.convert_to_opus_ogg_temp(media_path)
+                upload_path = temp_ogg
+            base = os.path.splitext(os.path.basename(media_path))[0] + ".ogg"
+            success, status_message = svc.send_media(recipient, upload_path, filename=base)
+            return {"success": success, "message": status_message}
+        except Exception as exc:
+            return {"success": False, "message": f"Failed to prepare audio message: {exc}"}
+        finally:
+            if temp_ogg and os.path.exists(temp_ogg):
+                try:
+                    os.remove(temp_ogg)
+                except OSError:
+                    pass
     success, status_message = whatsapp_audio_voice_message(recipient, media_path)
     return {
         "success": success,

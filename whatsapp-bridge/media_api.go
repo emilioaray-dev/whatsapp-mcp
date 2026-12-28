@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -13,7 +15,10 @@ import (
 	"go.mau.fi/whatsmeow"
 )
 
-const maxStreamMediaBytes uint64 = 25 * 1024 * 1024
+const (
+	maxStreamMediaBytes uint64 = 25 * 1024 * 1024
+	maxUploadMediaBytes int64  = 25 * 1024 * 1024
+)
 
 var (
 	errMediaNotFound = errors.New("media message not found")
@@ -169,5 +174,103 @@ func mediaHandler(fetch mediaFetcher) http.HandlerFunc {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(blob.Data)
+	}
+}
+
+type mediaSender func(recipient, caption, filename string, data []byte) (bool, string)
+
+// sendMediaHandler accepts multipart/form-data uploads strictly in memory via MultipartReader
+// (zero temp files on disk, compatible with readOnlyRootFilesystem: true).
+func sendMediaHandler(send mediaSender) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, maxUploadMediaBytes+1024*1024)
+		mr, err := r.MultipartReader()
+		if err != nil {
+			http.Error(w, "Expected multipart/form-data", http.StatusBadRequest)
+			return
+		}
+
+		var recipient, caption, filename string
+		var fileData []byte
+		var hasFile bool
+
+		for {
+			part, err := mr.NextPart()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				var maxErr *http.MaxBytesError
+				if errors.As(err, &maxErr) {
+					http.Error(w, "Media exceeds size limit", http.StatusRequestEntityTooLarge)
+					return
+				}
+				http.Error(w, "Invalid multipart request", http.StatusBadRequest)
+				return
+			}
+
+			name := part.FormName()
+			switch name {
+			case "recipient":
+				b, _ := io.ReadAll(io.LimitReader(part, 512))
+				recipient = strings.TrimSpace(string(b))
+			case "caption":
+				b, _ := io.ReadAll(io.LimitReader(part, 8192))
+				caption = string(b)
+			case "filename":
+				b, _ := io.ReadAll(io.LimitReader(part, 512))
+				filename = strings.TrimSpace(string(b))
+			case "file":
+				if filename == "" {
+					filename = strings.TrimSpace(part.FileName())
+				}
+				b, readErr := io.ReadAll(io.LimitReader(part, maxUploadMediaBytes+1))
+				if readErr != nil {
+					_ = part.Close()
+					var maxErr *http.MaxBytesError
+					if errors.As(readErr, &maxErr) {
+						http.Error(w, "Media exceeds size limit", http.StatusRequestEntityTooLarge)
+						return
+					}
+					http.Error(w, "Failed to read uploaded file", http.StatusBadRequest)
+					return
+				}
+				if int64(len(b)) > maxUploadMediaBytes {
+					_ = part.Close()
+					http.Error(w, "Media exceeds size limit", http.StatusRequestEntityTooLarge)
+					return
+				}
+				fileData = b
+				hasFile = true
+			}
+			_ = part.Close()
+		}
+
+		if recipient == "" {
+			http.Error(w, "Recipient is required", http.StatusBadRequest)
+			return
+		}
+		if !hasFile || len(fileData) == 0 {
+			http.Error(w, "File is required", http.StatusBadRequest)
+			return
+		}
+		if filename = safeFilename(filename); filename == "" {
+			filename = "file"
+		}
+
+		success, message := send(recipient, caption, filename, fileData)
+		w.Header().Set("Content-Type", "application/json")
+		if !success {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+		_ = json.NewEncoder(w).Encode(SendMessageResponse{
+			Success: success,
+			Message: message,
+		})
 	}
 }

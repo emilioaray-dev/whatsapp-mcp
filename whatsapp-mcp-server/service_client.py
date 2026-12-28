@@ -131,6 +131,45 @@ class ServiceClient:
             return False, str(e)
         return bool(result.get("success", False)), str(result.get("message", "Unknown response"))
 
+    def send_media(self, recipient: str, file_path: str, caption: str = "",
+                   filename: Optional[str] = None) -> Tuple[bool, str]:
+        """Upload a local file via multipart POST /api/send-media (no retries, max 25 MiB)."""
+        if not os.path.isfile(file_path):
+            return False, f"Media file not found: {file_path}"
+        max_bytes = 25 * 1024 * 1024
+        size = os.path.getsize(file_path)
+        if size == 0:
+            return False, "Media file is empty"
+        if size > max_bytes:
+            return False, "Media file exceeds 25 MiB limit"
+        headers = self._headers()
+        upload_name = filename or os.path.basename(file_path)
+        try:
+            with open(file_path, "rb") as fh:
+                resp = requests.post(
+                    self.base_url + "/api/send-media",
+                    data={"recipient": recipient, "caption": caption, "filename": upload_name},
+                    files={"file": (upload_name, fh, "application/octet-stream")},
+                    headers=headers,
+                    timeout=(5, 60),
+                    allow_redirects=False,
+                )
+        except requests.Timeout:
+            return False, "media upload timed out"
+        except requests.RequestException:
+            return False, "service unreachable"
+        if resp.status_code in (401, 403):
+            return False, DENIED
+        if resp.status_code == 413:
+            return False, "media exceeds size limit"
+        if resp.status_code != 200:
+            return False, f"service error: HTTP {resp.status_code}"
+        try:
+            result = resp.json()
+        except ValueError:
+            return False, "service returned an invalid response"
+        return bool(result.get("success", False)), str(result.get("message", "Unknown response"))
+
     def get_media_bytes(self, message_id: str, chat_jid: str) -> Tuple[bytes, str, str]:
         """Stream raw media bytes from GET /api/media without persisting on the bridge host."""
         headers = self._headers()
